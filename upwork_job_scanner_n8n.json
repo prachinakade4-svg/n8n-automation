@@ -1,0 +1,162 @@
+{
+  "name": "Upwork SAP Job Scanner — Prachi",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [{ "mode": "everyX", "value": 15, "unit": "minutes" }]
+        },
+        "filters": {
+          "sender": "upwork.com",
+          "readStatus": "unread"
+        },
+        "options": {
+          "dataPropertyAttachmentsPrefixName": "attachment_"
+        }
+      },
+      "id": "node_gmail_trigger",
+      "name": "Gmail — Watch Upwork",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1,
+      "position": [240, 300],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_WITH_YOUR_GMAIL_CREDENTIAL_ID",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build the prompt for Claude\nconst email = $input.first().json;\n\nconst subject = email.subject || 'No Subject';\nconst body = email.text || email.snippet || 'No body content';\nconst from = email.from || 'upwork.com';\nconst date = email.date || new Date().toISOString();\n\n// Trim body to first 2000 chars to save tokens\nconst trimmedBody = body.substring(0, 2000);\n\nconst prompt = `Score this Upwork job email against my profile.\n\nEMAIL SUBJECT: ${subject}\nFROM: ${from}\nDATE: ${date}\nBODY:\n${trimmedBody}\n\nReturn ONLY valid JSON (no markdown, no explanation):\n{\n  \"title\": \"job title from email\",\n  \"verdict\": \"YES\" or \"MAYBE\" or \"NO\",\n  \"scores\": {\n    \"language\": \"pass or fail or warn\",\n    \"tools\": \"pass or fail or warn\",\n    \"workmodel\": \"pass or fail or warn\",\n    \"contract\": \"pass or fail or warn\"\n  },\n  \"reason\": \"2-3 sentence explanation\",\n  \"rate\": \"rate mentioned or unknown\",\n  \"location\": \"location or remote\"\n}`;\n\nreturn [{\n  json: {\n    prompt,\n    subject,\n    date\n  }\n}];"
+      },
+      "id": "node_build_prompt",
+      "name": "Build Claude Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [460, 300]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            { "name": "x-api-key", "value": "REPLACE_WITH_YOUR_ANTHROPIC_API_KEY" },
+            { "name": "anthropic-version", "value": "2023-06-01" },
+            { "name": "content-type", "value": "application/json" }
+          ]
+        },
+        "sendBody": true,
+        "bodyContentType": "json",
+        "jsonBody": "={\n  \"model\": \"claude-sonnet-4-20250514\",\n  \"max_tokens\": 800,\n  \"system\": \"You are a job opportunity scorer for Prachi, a Senior SAP Data & Analytics Consultant with 10 years of experience based in Germany (near Cologne) on a job seeker visa.\\n\\nHer SAP skills: BW/4HANA, SAP Datasphere, SAP Analytics Cloud (SAC), SAP HANA Cloud, Native HANA, S/4HANA analytics. Certs: HANA 2.0, Datasphere, SAC. Also: React, Python, Flask, REST APIs, Claude AI API.\\n\\nHARD FILTERS (auto-NO if any fail):\\n1. Language: English-friendly. NO if requires C1/C2 German fluency.\\n2. Core SAP tools: Must involve BW/4HANA, Datasphere, SAC, HANA Cloud, or S/4HANA analytics.\\n3. Work model: Remote preferred. Max 2 days on-site. NO if full on-site or relocation required.\\n4. Contract: Freelance/contract ONLY. NO if permanent employment only.\\n\\nRATE LOGIC: Minimum acceptable rate is €20/hr. Target is €60-70/hr. Do NOT fail a job just because rate is below €60 — only fail if rate is explicitly below €20 or unpaid. Flag rate in your score.\nBONUS (boosts to YES): AI/automation component, English-speaking team, rate above €50/hr, strong portfolio/learning value.\\n\\nReturn ONLY valid JSON. No markdown. No preamble.\",\n  \"messages\": [\n    { \"role\": \"user\", \"content\": \"={{ $json.prompt }}\" }\n  ]\n}",
+        "options": {}
+      },
+      "id": "node_claude_api",
+      "name": "Claude AI — Score Job",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4,
+      "position": [680, 300]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Claude's response\nconst response = $input.first().json;\n\nlet resultText = '';\nif (response.content && Array.isArray(response.content)) {\n  resultText = response.content\n    .filter(b => b.type === 'text')\n    .map(b => b.text)\n    .join('');\n} else {\n  throw new Error('Unexpected Claude response format: ' + JSON.stringify(response));\n}\n\n// Strip markdown code fences if present\nconst cleaned = resultText.replace(/```json|```/g, '').trim();\n\nlet parsed;\ntry {\n  parsed = JSON.parse(cleaned);\n} catch(e) {\n  throw new Error('Failed to parse Claude JSON: ' + cleaned);\n}\n\n// Pass through subject from previous node\nconst subject = $('Build Claude Prompt').first().json.subject;\nconst date = $('Build Claude Prompt').first().json.date;\n\nreturn [{\n  json: {\n    ...parsed,\n    email_subject: subject,\n    scanned_at: date\n  }\n}];"
+      },
+      "id": "node_parse_response",
+      "name": "Parse Score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [900, 300]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": false,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "cond_yes",
+              "leftValue": "={{ $json.verdict }}",
+              "rightValue": "NO",
+              "operator": {
+                "type": "string",
+                "operation": "notEquals"
+              }
+            }
+          ],
+          "combinator": "and"
+        }
+      },
+      "id": "node_if_verdict",
+      "name": "Is it YES or MAYBE?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1120, 300]
+    },
+    {
+      "parameters": {
+        "chatId": "REPLACE_WITH_YOUR_TELEGRAM_CHAT_ID",
+        "text": "=🔔 *NEW UPWORK OPPORTUNITY*\n\n*{{ $json.verdict === 'YES' ? '✅ YES — Apply Now' : '🟡 MAYBE — Review First' }}*\n\n📋 *{{ $json.title }}*\n📍 {{ $json.location || 'Not specified' }}\n💶 {{ $json.rate || 'Rate not mentioned' }}\n\n📊 *Scores:*\n• Language: {{ $json.scores?.language || 'N/A' }}\n• SAP Tools: {{ $json.scores?.tools || 'N/A' }}\n• Work Model: {{ $json.scores?.workmodel || 'N/A' }}\n• Contract: {{ $json.scores?.contract || 'N/A' }}\n\n💬 *Why:*\n{{ $json.reason }}\n\n📧 Subject: {{ $json.email_subject }}\n⏰ {{ $json.scanned_at }}",
+        "additionalFields": {
+          "parse_mode": "Markdown",
+          "disable_notification": false
+        }
+      },
+      "id": "node_telegram",
+      "name": "Telegram — Send Alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1,
+      "position": [1340, 220],
+      "credentials": {
+        "telegramApi": {
+          "id": "REPLACE_WITH_YOUR_TELEGRAM_CREDENTIAL_ID",
+          "name": "Telegram account"
+        }
+      }
+    },
+    {
+      "parameters": {},
+      "id": "node_no_action",
+      "name": "No Action — Filtered Out",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1340, 400]
+    }
+  ],
+  "connections": {
+    "Gmail — Watch Upwork": {
+      "main": [[{ "node": "Build Claude Prompt", "type": "main", "index": 0 }]]
+    },
+    "Build Claude Prompt": {
+      "main": [[{ "node": "Claude AI — Score Job", "type": "main", "index": 0 }]]
+    },
+    "Claude AI — Score Job": {
+      "main": [[{ "node": "Parse Score", "type": "main", "index": 0 }]]
+    },
+    "Parse Score": {
+      "main": [[{ "node": "Is it YES or MAYBE?", "type": "main", "index": 0 }]]
+    },
+    "Is it YES or MAYBE?": {
+      "main": [
+        [{ "node": "Telegram — Send Alert", "type": "main", "index": 0 }],
+        [{ "node": "No Action — Filtered Out", "type": "main", "index": 0 }]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "instanceId": "upwork-scanner-prachi"
+  },
+  "tags": ["upwork", "sap", "job-scanner", "automation"]
+}
